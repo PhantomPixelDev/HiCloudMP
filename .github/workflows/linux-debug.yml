@@ -36,12 +36,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
           PYTHONFAULTHANDLER: "1"
         run: |
-          cat >> tests/conftest.py <<'EOF'
-
-
-def pytest_runtest_logstart(nodeid, location):
-    print("CRASH-TRACE", nodeid, flush=True)
-EOF
+          printf '\n\ndef pytest_runtest_logstart(nodeid, location):\n    print("CRASH-TRACE", nodeid, flush=True)\n' >> tests/conftest.py
           python -m pytest -q || true
 
       - name: Replicate the CI test gate
