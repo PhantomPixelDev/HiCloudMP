@@ -31,6 +31,19 @@ jobs:
           python -m pip install "imageio-ffmpeg==0.6.0"
           python -m pip install -r requirements-dev.txt
 
+      - name: Trace the crash location
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONFAULTHANDLER: "1"
+        run: |
+          cat >> tests/conftest.py <<'EOF'
+
+
+def pytest_runtest_logstart(nodeid, location):
+    print("CRASH-TRACE", nodeid, flush=True)
+EOF
+          python -m pytest -q || true
+
       - name: Replicate the CI test gate
         env:
           QT_QPA_PLATFORM: offscreen
