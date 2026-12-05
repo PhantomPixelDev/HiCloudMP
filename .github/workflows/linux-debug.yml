@@ -31,14 +31,16 @@ jobs:
           python -m pip install "imageio-ffmpeg==0.6.0"
           python -m pip install -r requirements-dev.txt
 
-      - name: Bisect the crash
+      - name: Replicate the CI test gate
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONFAULTHANDLER: "1"
         run: |
-          run() { echo "===== $1 ====="; shift; python -m pytest -v -p no:cacheprovider --tb=short "$@" || true; }
-          run "A qthread-alone" tests/test_qthread_lifecycle.py
-          run "B cloud-session + qthread" tests/test_cloud_session_recovery.py tests/test_qthread_lifecycle.py
-          run "C cover-pipeline + qthread" tests/test_cover_pipeline.py tests/test_qthread_lifecycle.py
-          run "D full minus new files" --ignore=tests/test_cloud_lazy_tree.py --ignore=tests/test_cover_cache.py --ignore=tests/test_queue_sorting.py --ignore=tests/test_startup_render.py --ignore=tests/test_library_cache.py --ignore=tests/test_cloud_session_recovery.py
-          run "E new files only" tests/test_cloud_session_recovery.py tests/test_cover_cache.py tests/test_library_cache.py tests/test_cloud_lazy_tree.py tests/test_queue_sorting.py tests/test_startup_render.py
+          ok=0
+          for i in 1 2 3; do
+            echo "pytest attempt $i"
+            rm -f pytest-linux.xml
+            python -m pytest -q --junitxml=pytest-linux.xml || true
+            if python tools/junit_gate.py pytest-linux.xml; then ok=1; break; fi
+          done
+          test "$ok" = 1
