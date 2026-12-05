@@ -863,3 +863,27 @@ Suite: 455 passed, 2 skipped. Ruff: clean.
 
 Suite: 473 passed, 2 skipped. Ruff: clean.
 
+## 2026-12-05 — perf: cover cache, lazy cloud tree, coalesced startup, sortable queue
+
+- **Cover-art disk cache** (`cover_cache.py`): PNG payloads are cached under
+  the user cache dir. Keys ignore volatile session credentials (Subsonic
+  `t`/`s`, Ampache `auth`) so a rescan/restart still hits the entry; local
+  files key on path + mtime so re-tagged art invalidates. Old entries are
+  pruned past a cap. Repeat track views are now offline/instant.
+- **Lazy cloud tree:** `Cloud Media` creates account rows only; folders and
+  files are built on first expand (`itemExpanded` → `populate_cloud_account`).
+  Measured on the real 1,527-track catalog: startup build 0.163s → 0.027s;
+  the 0.10s build now happens only when the user opens the account.
+- **Coalesced startup render:** media folders, clouds, playlists and the
+  scan cache used to rebuild the whole library tree four times during
+  `MusicPlayer.__init__`. Renders are now suspended during those loads and
+  flushed once.
+- **Sortable queue table:** click Title/Artist/Album headers to sort and
+  click again to reverse (header arrow shows mode + direction, persisted
+  across restarts). The combo stays as the explicit "Original" control and
+  resets to ascending. Queue rows gained per-cell tooltips, alternating row
+  bands, and full-row selection; command-line startup files now fill
+  Artist/Album cells from the tag cache.
+
+Suite: 493 passed, 2 skipped. Ruff: clean.
+

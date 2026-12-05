@@ -8,8 +8,8 @@ must be ignored when the media-folder set changed.
 import json
 import os
 
-import player as player_mod
-from library_store import LibraryStore
+from hicloudmp.ui import player as player_mod
+from hicloudmp.core.library_store import LibraryStore
 
 
 def test_library_store_snapshot_roundtrip():

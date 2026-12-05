@@ -35,22 +35,14 @@ from PySide6.QtGui import QIcon, QAction, QKeySequence, QColor
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 # Import custom modules
-<<<<<<< C:/Users/tpwin/AppData/Local/Temp/ours.py
 from hicloudmp.core import secure_store
-from hicloudmp.utils import SUPPORTED_EXTS, is_music_file, scan_music_files, format_time, MEDIA_FOLDERS_FILE, CLOUD_FILES_FILE, PLAYLISTS_FILE, open_folder, atomic_write_text
+from hicloudmp.utils import (SUPPORTED_EXTS, is_music_file, scan_music_files,
+                            format_time, MEDIA_FOLDERS_FILE, CLOUD_FILES_FILE,
+                            PLAYLISTS_FILE, LIBRARY_CACHE_FILE, open_folder,
+                            atomic_write_text)
 from hicloudmp.core.playlist import Playlist
 from hicloudmp.core.workers import DownloadWorker, ScanCloudWorker
 from hicloudmp.resources import resource_path
-=======
-import secure_store
-from utils import (
-    SUPPORTED_EXTS, is_music_file, scan_music_files, format_time, 
-    MEDIA_FOLDERS_FILE, CLOUD_FILES_FILE, PLAYLISTS_FILE, LIBRARY_CACHE_FILE,
-    open_folder, atomic_write_text
-)
-from playlist import Playlist
-from workers import DownloadWorker, ScanCloudWorker
->>>>>>> C:/Users/tpwin/AppData/Local/Temp/theirs.py
 
 
 # Playlist files that can be dropped onto the queue (they get imported);
@@ -265,7 +257,6 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         # must exist before setup_ui() connects search/tree signals.
         try:
             self.library_mgr = LibraryView(self)
-            self.update_library_tree = self.library_mgr.update_library_tree
             self.on_library_item_clicked = self.library_mgr.on_library_item_clicked
             self.search_music = self.library_mgr.search_music
         except Exception as e:
@@ -278,6 +269,13 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         # background rescan finishes (see _load/_save_library_cache).
         self._library_cache_loaded = False
         self._library_cache_folders = None
+        # Startup loads several data files back-to-back; coalesce their
+        # tree rebuilds into one render after all data is in.
+        self._library_render_suspended = False
+        self._library_render_dirty = False
+        # Queue sort direction (header clicks toggle it; the combo resets
+        # to ascending when a new mode is chosen).
+        self._queue_sort_desc = False
 
         # UI
         self.setup_ui()
@@ -309,11 +307,13 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         # Local Media tree automatically (debounced burst -> one scan).
         self._init_folder_watch()
 
-        # Load saved data
+        # Load saved data (coalesce the tree rebuilds into one render)
+        self._library_render_suspended = True
         self.load_media_folders()
         self.load_clouds()
         self.load_playlists()
         self._load_library_cache()
+        self._flush_library_render()
         self.apply_output_device_setting()
         self._start_local_scan()
         
@@ -357,8 +357,39 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         for p in paths:
             if p not in self.playlist:
                 self.playlist.append(p)
-                self.playlist_widget.addItem(os.path.basename(p))
+                self.playlist_widget.addQueueRow(*self.meta.queue_cells(p))
         self.current_index = self.playlist.index(paths[0])
+
+    # ------------------------------------------------------- library render
+    def update_library_tree(self):
+        """Render the library tree, coalescing bursts.
+
+        Startup loads media folders, clouds, playlists and the scan cache
+        back-to-back; one render after all of them is enough. While
+        suspended, requests only mark the tree dirty.
+        """
+        if getattr(self, "_library_render_suspended", False):
+            self._library_render_dirty = True
+            return
+        mgr = getattr(self, "library_mgr", None)
+        if mgr is not None:
+            mgr.update_library_tree()
+
+    def _flush_library_render(self):
+        """End a suspended render burst and render once if anything asked."""
+        self._library_render_suspended = False
+        if getattr(self, "_library_render_dirty", False):
+            self._library_render_dirty = False
+            self.update_library_tree()
+
+    def _on_library_item_expanded(self, item):
+        """Lazy cloud tree: build an account's rows on first expansion."""
+        mgr = getattr(self, "library_mgr", None)
+        if mgr is not None:
+            try:
+                mgr.on_library_item_expanded(item)
+            except Exception as e:
+                print(f"Warning: cloud tree expand failed: {e}")
         
     def _create_menubar(self):
         """Standard top menu bar: File / Playback / Tools / Help."""
@@ -830,6 +861,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         self.library_tree.header().resizeSection(1, 130)
         self.library_tree.header().resizeSection(2, 130)
         self.library_tree.itemDoubleClicked.connect(self.on_library_item_clicked)
+        self.library_tree.itemExpanded.connect(self._on_library_item_expanded)
         self.library_tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.library_tree.customContextMenuRequested.connect(self.show_library_context_menu)
         side.addWidget(self.library_tree, 1)
@@ -895,7 +927,8 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         self.playlist_search_input.textChanged.connect(self.filter_playlist)
         self.playlist_sort_combo = QComboBox()
         self.playlist_sort_combo.addItems(["Original", "Title", "Artist", "Album"])
-        self.playlist_sort_combo.currentIndexChanged.connect(self.sort_playlist)
+        self.playlist_sort_combo.currentIndexChanged.connect(
+            self._on_sort_combo_changed)
         playlist_controls.addWidget(self.playlist_search_input, 1)
         playlist_controls.addWidget(self.playlist_sort_combo)
         stage_col.addLayout(playlist_controls)
@@ -934,6 +967,8 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
 
         self.playlist_widget = PlaylistQueueWidget()
         self.playlist_widget.itemDoubleClicked.connect(self.play_selected)
+        self.playlist_widget.header().sectionClicked.connect(
+            self._on_queue_header_clicked)
         self.playlist_widget.setContextMenuPolicy(Qt.CustomContextMenu)
         self.playlist_widget.customContextMenuRequested.connect(self.show_playlist_context_menu)
         # Drag-and-drop reordering + multi-select come built in
@@ -954,6 +989,9 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             saved_sort = self.settings.value("ui/queue_sort_mode", 0, type=int)
             if 0 <= saved_sort < self.playlist_sort_combo.count():
                 self.playlist_sort_combo.setCurrentIndex(saved_sort)
+            self._queue_sort_desc = bool(
+                self.settings.value("ui/queue_sort_desc", False, type=bool))
+            self._update_sort_indicator()
             saved_filter = str(
                 self.settings.value("ui/queue_filter", "") or "")
             if saved_filter:
@@ -2043,7 +2081,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         cloud = self.clouds[cloud_idx]
         handler = self._cloud_handlers.get(cloud_idx)
         if handler is None:
-            from cloud_handlers import CLOUD_TYPES
+            from hicloudmp.cloud.cloud_handlers import CLOUD_TYPES
             cls = CLOUD_TYPES.get(cloud.get("type"))
             if cls is None:
                 return None
@@ -3419,7 +3457,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             if not isinstance(data, dict) or \
                     data.get("media_folders") != list(self.media_folders):
                 return
-            from library_store import LibraryStore
+            from hicloudmp.core.library_store import LibraryStore
             self.library_store = LibraryStore.from_dict(data)
             self._library_cache_folders = list(self.media_folders)
             self._library_cache_loaded = True
@@ -4073,6 +4111,8 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         try:
             self.settings.setValue("ui/queue_sort_mode",
                                    self.playlist_sort_combo.currentIndex())
+            self.settings.setValue("ui/queue_sort_desc",
+                                   bool(self._queue_sort_desc))
             self.settings.setValue("ui/queue_filter",
                                    self.playlist_search_input.text())
         except Exception as e:
@@ -4090,9 +4130,51 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         except Exception as e:
             print(f"Warning: queue view re-apply failed: {e}")
 
+    def _sort_mode_for_column(self, col):
+        return {0: "Title", 1: "Artist", 2: "Album"}.get(col)
+
+    def _update_sort_indicator(self):
+        """Header arrow mirrors the active mode + direction; Original has
+        no column, so the arrow hides."""
+        header = self.playlist_widget.header()
+        col = {"Title": 0, "Artist": 1, "Album": 2}.get(
+            self.playlist_sort_combo.currentText())
+        if col is None:
+            header.setSortIndicatorShown(False)
+            return
+        order = (Qt.SortOrder.DescendingOrder if self._queue_sort_desc
+                 else Qt.SortOrder.AscendingOrder)
+        header.setSortIndicator(col, order)
+        header.setSortIndicatorShown(True)
+
+    def _on_sort_combo_changed(self):
+        """A mode chosen from the combo always starts ascending."""
+        self._queue_sort_desc = False
+        self._update_sort_indicator()
+        self.sort_playlist()
+
+    def _on_queue_header_clicked(self, col):
+        """Click a column to sort by it; click again to reverse."""
+        mode = self._sort_mode_for_column(col)
+        if mode is None:
+            return
+        if self.playlist_sort_combo.currentText() == mode:
+            self._queue_sort_desc = not self._queue_sort_desc
+        else:
+            self._queue_sort_desc = False
+            combo = self.playlist_sort_combo
+            combo.blockSignals(True)
+            try:
+                combo.setCurrentIndex(combo.findText(mode))
+            finally:
+                combo.blockSignals(False)
+        self._update_sort_indicator()
+        self.sort_playlist()
+
     def sort_playlist(self):
         widget = self.playlist_widget
         mode = self.playlist_sort_combo.currentText()
+        descending = bool(getattr(self, "_queue_sort_desc", False))
         widget.setUpdatesEnabled(False)
         try:
             # Rows sort off their table cells; local rows fall back to the
@@ -4134,14 +4216,17 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             if mode == "Original":
                 items.sort(key=lambda x: x[3])
             elif mode == "Title":
-                items.sort(key=lambda x: x[2]["title"].lower())
+                items.sort(key=lambda x: x[2]["title"].lower(),
+                           reverse=descending)
             elif mode == "Artist":
                 items.sort(key=lambda x: (x[2]["artist"].lower(),
-                                          x[2]["title"].lower()))
+                                          x[2]["title"].lower()),
+                           reverse=descending)
             elif mode == "Album":
                 items.sort(key=lambda x: (x[2]["album"].lower(),
                                           x[2]["artist"].lower(),
-                                          x[2]["title"].lower()))
+                                          x[2]["title"].lower()),
+                           reverse=descending)
             # Re-permute the existing rows (cells survive, no rebuild).
             # Take everything out first: mutating indices mid-scan corrupts
             # the remaining rows' positions.
@@ -4163,6 +4248,11 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             self.playlist = self.active_playlist.items
         else:
             self.playlist = new_playlist
+        # Row surgery can reset the header; restore the arrow afterwards.
+        try:
+            self._update_sort_indicator()
+        except Exception:
+            pass
 
     
     def _check_all_scans_complete(self):

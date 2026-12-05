@@ -52,15 +52,25 @@ class PlaylistQueueWidget(QTreeWidget):
         self.setHeaderLabels(COLS)
         self.setRootIsDecorated(False)          # flat rows, no expander rail
         self.setUniformRowHeights(True)
+        self.setAlternatingRowColors(True)      # readable row bands
         self.setAllColumnsShowFocus(True)
         self.setExpandsOnDoubleClick(False)
         self.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
         self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.header().resizeSection(TITLE, 300)
         self.header().resizeSection(ARTIST, 150)
         self.header().resizeSection(ALBUM, 150)
+        self.header().setStretchLastSection(True)
         self._row_seq = 0
+
+    @staticmethod
+    def _apply_tooltips(item):
+        """Full cell text as tooltip: narrow columns must not hide data."""
+        for col in range(3):
+            item.setToolTip(col, item.text(col))
 
     def _stamp(self, item):
         """Give a NEW row its place in the load order."""
@@ -78,6 +88,7 @@ class PlaylistQueueWidget(QTreeWidget):
         compatible) or (title, artist[, album]) cells."""
         item = PlaylistQueueItem(_cells(value))
         self._stamp(item)
+        self._apply_tooltips(item)
         self.addTopLevelItem(item)
         return item
 
@@ -91,6 +102,7 @@ class PlaylistQueueWidget(QTreeWidget):
             return value
         item = PlaylistQueueItem(_cells(value))
         self._stamp(item)
+        self._apply_tooltips(item)
         self.insertTopLevelItem(min(row, self.topLevelItemCount()), item)
         return item
 

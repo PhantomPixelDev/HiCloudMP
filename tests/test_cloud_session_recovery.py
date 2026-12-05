@@ -12,7 +12,7 @@ import time
 
 from PySide6.QtMultimedia import QMediaPlayer
 
-import player as player_mod
+from hicloudmp.ui import player as player_mod
 
 
 class _FakeAmpacheResponse:
@@ -33,7 +33,7 @@ def _ampache_config():
 
 def _fake_handshake(monkeypatch, token="FRESHTOKEN"):
     """Patch requests.get so only the handshake succeeds; return its calls."""
-    import cloud_handlers as ch
+    from hicloudmp.cloud import cloud_handlers as ch
 
     calls = []
 
@@ -49,7 +49,7 @@ def _fake_handshake(monkeypatch, token="FRESHTOKEN"):
 
 def test_ampache_catalog_stores_song_id(monkeypatch):
     """The id is what lets playback rebuild a URL after the token expires."""
-    import cloud_handlers as ch
+    from hicloudmp.cloud import cloud_handlers as ch
 
     catalog = (
         '<root><auth>t0k</auth>'
@@ -75,7 +75,7 @@ def test_ampache_catalog_stores_song_id(monkeypatch):
 
 def test_ampache_stream_url_reauthenticates_with_fresh_token(monkeypatch):
     """A saved URL with a dead token must be rebuilt, not reused."""
-    import cloud_handlers as ch
+    from hicloudmp.cloud import cloud_handlers as ch
 
     calls = _fake_handshake(monkeypatch, "FRESHTOKEN")
     h = ch.AmpacheHandler(_ampache_config())
@@ -94,7 +94,7 @@ def test_ampache_stream_url_reauthenticates_with_fresh_token(monkeypatch):
 
 def test_ampache_stream_url_reuses_a_fresh_token(monkeypatch):
     """One handshake serves many tracks; playback must not re-auth per song."""
-    import cloud_handlers as ch
+    from hicloudmp.cloud import cloud_handlers as ch
 
     calls = _fake_handshake(monkeypatch)
     h = ch.AmpacheHandler(_ampache_config())
@@ -111,7 +111,7 @@ def test_ampache_stream_url_reuses_a_fresh_token(monkeypatch):
 def test_ampache_stream_url_refreshes_a_stale_token(monkeypatch):
     """A token older than the TTL is refreshed even if playback has not
     failed yet, so the first track after a long idle still plays."""
-    import cloud_handlers as ch
+    from hicloudmp.cloud import cloud_handlers as ch
 
     calls = _fake_handshake(monkeypatch, "NEWTOK")
     h = ch.AmpacheHandler(_ampache_config())
@@ -126,7 +126,7 @@ def test_ampache_stream_url_refreshes_a_stale_token(monkeypatch):
 
 def test_ampache_stream_url_derives_song_id_from_legacy_saved_url(monkeypatch):
     """Catalogs saved before ids were stored must heal without a rescan."""
-    import cloud_handlers as ch
+    from hicloudmp.cloud import cloud_handlers as ch
 
     _fake_handshake(monkeypatch, "NEWTOK")
     h = ch.AmpacheHandler(_ampache_config())

@@ -105,6 +105,8 @@ def test_library_tree_cloud_rows_show_metadata(music_player):
     cloud_root = tree.topLevelItem(2)
     assert cloud_root.text(0) == "Cloud Media"
     account = cloud_root.child(0)
+    # Cloud rows are built lazily when the account is expanded.
+    music_player.library_mgr.on_library_item_expanded(account)
     folder_item = account.child(0)
     row = folder_item.child(0)
     # Catalog title (name), not the remote filename.

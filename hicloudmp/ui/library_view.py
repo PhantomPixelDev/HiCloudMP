@@ -128,56 +128,82 @@ class LibraryView:
     def _insert_cloud_root(self, position):
         tree = self.app.library_tree
         folder_icon = self.app.style().standardIcon(QStyle.SP_DirIcon)
-        file_icon = self.app.style().standardIcon(QStyle.SP_FileIcon)
         cloud_root = QTreeWidgetItem(["Cloud Media"])
         cloud_root.setExpanded(True)
         tree.insertTopLevelItem(position, cloud_root)
         for idx, cloud in enumerate(self.app.clouds):
             cloud_item = QTreeWidgetItem(cloud_root, [cloud["name"]])
-            cloud_item.setData(0, Qt.UserRole, {"type": "cloud_account", "index": idx})
+            cloud_item.setData(0, Qt.UserRole, {
+                "type": "cloud_account", "index": idx, "populated": False})
             cloud_item.setIcon(0, folder_icon)
-            if "files" in cloud and cloud["files"]:
-                folder_structure = {}
-                for file_idx, file in enumerate(cloud["files"]):
-                    path = file["path"].replace('//', '/').strip('/')
-                    parts = path.split("/")
-                    if len(parts) > 1:
-                        folder = "/".join(parts[:-1]) or "/"
-                        filename = parts[-1]
-                    else:
-                        folder = "/"
-                        filename = path
-                    if folder not in folder_structure:
-                        folder_structure[folder] = []
-                    folder_structure[folder].append({"name": filename, "file_index": file_idx})
-                for folder, files in folder_structure.items():
-                    if not folder:
-                        continue
-                    folder_item = QTreeWidgetItem(cloud_item, [folder])
-                    folder_item.setData(0, Qt.UserRole, {
-                        "type": "cloud_folder",
-                        "cloud_index": idx,
-                        "folder": folder,
-                        "file_indices": [f["file_index"] for f in files]
-                    })
-                    folder_item.setIcon(0, folder_icon)
-                    for f in files:
-                        file_info = cloud["files"][f["file_index"]]
-                        # Catalog cells: title comes from `name`
-                        # (Subsonic rows carry it there), the remote
-                        # filename is only the fallback cell.
-                        title = str(file_info.get("name")
-                                    or f["name"] or "")
-                        artist = str(file_info.get("artist") or "")
-                        album = str(file_info.get("album") or "")
-                        file_item = QTreeWidgetItem(
-                            folder_item, [title, artist, album])
-                        file_item.setData(0, Qt.UserRole, {
-                            "type": "cloud_file",
-                            "cloud_index": idx,
-                            "file_index": f["file_index"]
-                        })
-                        file_item.setIcon(0, file_icon)
+            if cloud.get("files"):
+                # A real catalog can hold thousands of rows; build them when
+                # the user opens the account, not at startup.
+                cloud_item.setChildIndicatorPolicy(
+                    QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
+
+    def on_library_item_expanded(self, item):
+        """Populate a lazy cloud account the first time it is expanded."""
+        if item is None:
+            return
+        data = item.data(0, Qt.UserRole)
+        if not data or data.get("type") != "cloud_account":
+            return
+        if data.get("populated"):
+            return
+        self.populate_cloud_account(item)
+
+    def populate_cloud_account(self, account_item):
+        """Build an account's folder/file rows from the in-memory catalog."""
+        data = account_item.data(0, Qt.UserRole) or {}
+        idx = data.get("index")
+        if not isinstance(idx, int) or not (0 <= idx < len(self.app.clouds)):
+            return
+        if data.get("populated"):
+            return
+        cloud = self.app.clouds[idx]
+        folder_icon = self.app.style().standardIcon(QStyle.SP_DirIcon)
+        file_icon = self.app.style().standardIcon(QStyle.SP_FileIcon)
+        folder_structure = {}
+        for file_idx, file in enumerate(cloud.get("files") or []):
+            path = str(file.get("path") or "").replace('//', '/').strip('/')
+            parts = path.split("/")
+            if len(parts) > 1:
+                folder = "/".join(parts[:-1]) or "/"
+                filename = parts[-1]
+            else:
+                folder = "/"
+                filename = path
+            folder_structure.setdefault(folder, []).append(
+                {"name": filename, "file_index": file_idx})
+        for folder, files in folder_structure.items():
+            if not folder:
+                continue
+            folder_item = QTreeWidgetItem(account_item, [folder])
+            folder_item.setData(0, Qt.UserRole, {
+                "type": "cloud_folder",
+                "cloud_index": idx,
+                "folder": folder,
+                "file_indices": [f["file_index"] for f in files],
+            })
+            folder_item.setIcon(0, folder_icon)
+            for f in files:
+                file_info = cloud["files"][f["file_index"]]
+                # Catalog cells: title comes from `name` (Subsonic rows carry
+                # it there), the remote filename is only the fallback cell.
+                title = str(file_info.get("name") or f["name"] or "")
+                artist = str(file_info.get("artist") or "")
+                album = str(file_info.get("album") or "")
+                file_item = QTreeWidgetItem(
+                    folder_item, [title, artist, album])
+                file_item.setData(0, Qt.UserRole, {
+                    "type": "cloud_file",
+                    "cloud_index": idx,
+                    "file_index": f["file_index"],
+                })
+                file_item.setIcon(0, file_icon)
+        data["populated"] = True
+        account_item.setData(0, Qt.UserRole, data)
 
     def search_music(self):
         """Search the in-memory index (local) + cloud file lists.

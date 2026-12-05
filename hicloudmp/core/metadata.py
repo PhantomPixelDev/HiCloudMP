@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QPixmap, QPainter
 
 from hicloudmp.core.cover_extractor import CoverExtractor
+from hicloudmp.core import cover_cache
 
 # Cover-art QThreads that are still running when the app closes must keep a
 # strong reference until they finish: destroying a running QThread from
@@ -37,6 +38,12 @@ class CoverArtWorker(QThread):
             if self._abort:
                 self.finished.emit(b"")
                 return
+            # Repeat views (track changes, restarts, rescans) hit the disk
+            # cache instead of downloading or re-decoding the artwork.
+            cached = cover_cache.load(self.source, is_url=self.is_url)
+            if cached:
+                self.finished.emit(cached)
+                return
             img = CoverExtractor.extract_cover(self.source, is_url=self.is_url)
             data = b""
             if img is not None and not self._abort:
@@ -46,6 +53,8 @@ class CoverArtWorker(QThread):
             if self._abort:
                 self.finished.emit(b"")
                 return
+            if data:
+                cover_cache.save(self.source, is_url=self.is_url, data=data)
             self.finished.emit(data)
         except Exception:
             try:
