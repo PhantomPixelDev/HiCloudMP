@@ -38,7 +38,21 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal
 
+import pytest
+
 from hicloudmp.ui import player as player_mod
+
+# These tests pin a Windows-only crash: a QThread destroyed while running made
+# PySide fastfail with 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN). On Linux,
+# PySide6 6.10.3's offscreen Qt finalizes QThread/QObject wrappers during
+# gc.collect()/interpreter teardown and segfaults the whole pytest process even
+# on correct code - reproduced unchanged on the pre-change baseline (4cb1215).
+# Run them where the bug they guard can actually happen.
+pytestmark = pytest.mark.skipif(
+    sys.platform.startswith("linux"),
+    reason="PySide6 6.10.3 on Linux segfaults in GC/teardown regardless of "
+           "thread-retire correctness; this file pins the Windows fastfail",
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 

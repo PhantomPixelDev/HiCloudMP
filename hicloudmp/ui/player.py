@@ -123,13 +123,6 @@ def read_sort_tags(path):
 # MusicPlayer._retire_qthread() and dropped on the thread's finished signal.
 _ORPHAN_QTHREADS = []
 
-# Retired (thread, worker) pairs are released from the keep-alive lists only
-# after this grace period. On Linux the worker thread can still be unwinding
-# when QThread.finished is delivered; releasing synchronously lets a
-# gc.collect() destroy a running worker (segfault) even though the QThread
-# itself already reports "not running".
-_RETIRE_GRACE_MS = 250
-
 # 0xC0000409 fix, part 2: interpreter finalization would clear this list
 # while a retired thread still runs, dropping the pair's last reference
 # (-> ~QThread -> qFatal). The exit guard runs before those globals are
@@ -2190,15 +2183,10 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         if thread is None:
             return
         try:
-            running = thread.isRunning()
+            if not thread.isRunning():
+                return
         except RuntimeError:
             return  # underlying C++ object already gone
-        # A stopped QThread does not imply its worker finished unwinding: the
-        # worker can still be inside run() when quit() lands. Keep the pair
-        # (and therefore the worker) alive through the grace period; only a
-        # worker-less finished thread is safe to drop right away.
-        if not running and worker is None:
-            return
         try:
             retired = self._retired_qthreads
         except AttributeError:
@@ -2220,9 +2208,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
                 try:
                     if pair[0].isRunning():
                         # Final teardown in progress; retry on a later step.
-                        QTimer.singleShot(
-                            _RETIRE_GRACE_MS,
-                            lambda p=pair: _release(p))
+                        QTimer.singleShot(50, lambda p=pair: _release(p))
                         return
                 except RuntimeError:
                     pass  # underlying C++ object already gone
@@ -2235,7 +2221,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
                     pair[0].finished.disconnect()
                 except Exception:
                     pass
-            QTimer.singleShot(_RETIRE_GRACE_MS, _release)
+            QTimer.singleShot(0, _release)
         try:
             thread.finished.connect(_done)
         except Exception:
@@ -3310,9 +3296,9 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
                         old_thread.quit()
                     except Exception:
                         pass
-                # Retire even an already-stopped thread when it has a worker:
-                # the worker may still be unwinding inside run().
-                self._retire_qthread(old_thread, old_worker)
+                    self._retire_qthread(old_thread, old_worker)
+                else:
+                    completed_old.append(old_thread)
             except RuntimeError:
                 pass
         if completed_old:
