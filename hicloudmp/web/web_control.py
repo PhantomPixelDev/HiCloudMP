@@ -357,6 +357,13 @@ class WebControlServer:
         except Exception:
             pass
 
+    def broadcast_progress(self):
+        """Push just the playhead (4 Hz live remote; cheap)."""
+        try:
+            self._broadcast_progress()
+        except Exception:
+            pass
+
     def _html(self):
         # No longer used, but kept for reference
         return """(moved to web_panel.html)"""

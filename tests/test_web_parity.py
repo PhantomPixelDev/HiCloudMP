@@ -65,6 +65,32 @@ def test_broadcast_state_pushes_status_and_progress(web_server, music_player,
     assert "progress" in names
 
 
+def test_broadcast_progress_pushes_only_the_playhead(web_server,
+                                                     sio_client_drained):
+    """Live remote: the 4 Hz push must be a cheap progress-only event, not a
+    full status rebuild every tick."""
+    client = sio_client_drained
+    client.get_received()
+
+    web_server.broadcast_progress()
+
+    names = [m["name"] for m in client.get_received()]
+    assert names == ["progress"]
+
+
+def test_web_push_timer_starts_and_stops(music_player):
+    """The desktop pushes the playhead while the remote is running; the
+    timer must be created on first use and stop with the server."""
+    mp = music_player
+    mp._start_web_push()
+    assert mp._web_push_timer is not None
+    assert mp._web_push_timer.isActive()
+    assert mp._web_push_timer.interval() <= 500, "remote must feel live"
+
+    mp._stop_web_push()
+    assert not mp._web_push_timer.isActive()
+
+
 def test_desktop_volume_change_is_pushed(web_server, music_player,
                                          sio_client_drained):
     mp = music_player

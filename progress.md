@@ -833,3 +833,33 @@ Suite: 455 passed, 2 skipped. Ruff: clean.
 - README logo switched to the app icon; installer badge recolored purple.
 
 Suite: 455 passed, 2 skipped. Ruff: clean.
+
+## 2026-12-05 — fix(cloud): heal expired Ampache sessions and stop the skip-storm
+
+- **Confirmed root cause (this machine's crashlog):** saved Ampache catalog
+  URLs embed the session token from scan time. After a restart the server
+  answers HTTP 200 with `<error errorCode="4701">Invalid Login - invalid
+  session token</error>`; FFmpeg reports `Invalid data found when processing
+  input`, the app retried the same dead URL and auto-skipped through the
+  whole queue. Reproduced with the saved link: rebuilt URL returns
+  `206 audio/flac`, saved one returns the XML error.
+- **Fix:** Ampache entries now store the song id; `AmpacheHandler.stream_url()`
+  re-handshakes (cached for 10 min) and rebuilds `action=stream` URLs at play
+  time. Legacy catalogs without ids recover the id from the saved URL, so the
+  existing 1,527-track catalog heals without a rescan. Authentication runs on
+  a worker thread; a generation guard drops late handshakes.
+- **Skip-storm:** the app-wide InvalidMedia handler now defers to the stream
+  retry slot (both used to fire, starting two tracks at once); EndOfMedia is
+  no longer retried; two consecutive dead tracks stop the queue with one
+  clear message instead of skipping 1,500 rows. A failed cloud stream drops
+  the cached provider token so the next attempt re-authenticates.
+- **Live remote:** the desktop pushes the playhead to the web panel at 4 Hz
+  (`broadcast_progress` + UI-thread QTimer) instead of waiting for the 1 Hz
+  poll; the poll stays as a fallback.
+- **Instant library:** completed scans are cached atomically
+  (`library_cache.json`) and rendered before the background rescan; the
+  rescan prunes deleted files and replaces the cache. Folder changes
+  invalidate it.
+
+Suite: 473 passed, 2 skipped. Ruff: clean.
+

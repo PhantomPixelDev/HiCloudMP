@@ -18,6 +18,8 @@ data_dir = user_data_dir(app_name, app_author, ensure_exists=True)
 MEDIA_FOLDERS_FILE = os.path.join(data_dir, "mediafolders.json")
 CLOUD_FILES_FILE = os.path.join(data_dir, "cloudfiles.json")
 PLAYLISTS_FILE = os.path.join(data_dir, "playlists.json")
+# Startup cache of the last completed local scan (rendered immediately).
+LIBRARY_CACHE_FILE = os.path.join(data_dir, "library_cache.json")
 
 # Windows platform flag (pywin32 removed along with the dead media-key
 # handler it fed — nothing imports pywin32 anymore)

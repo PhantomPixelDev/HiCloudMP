@@ -21,6 +21,15 @@ class CloudHandlerBase:
         
     def get_links(self):
         return self.files
+
+    def stream_url(self, file_info):
+        """Playable URL for one catalog entry.
+
+        Catalog URLs are saved to disk, so providers whose links embed a
+        session token (Ampache) must rebuild the URL at play time. The
+        default is the saved URL; handlers override this when needed.
+        """
+        return file_info.get("url", "") or ""
         
     def get_progress(self):
         # During directory discovery, use discovery_progress
@@ -387,10 +396,14 @@ class _HTTPCloudHandler(CloudHandlerBase):
         return requests.get(url, params=params, timeout=timeout)
 
     def _add_song(self, path_extra=None, path=None, url=None, name="",
-                  artist="", album="", cover_url=None):
+                  artist="", album="", cover_url=None, song_id=None):
         entry = {"path": path or "", "url": url or "", "name": name,
                  "artist": artist or "Unknown Artist",
                  "album": album or "Unknown Album"}
+        if song_id:
+            # Stable id: lets playback rebuild the URL when the provider's
+            # saved session token has expired (Ampache).
+            entry["id"] = str(song_id)
         if cover_url:
             entry["cover_url"] = cover_url
         if path_extra:
@@ -409,16 +422,20 @@ class AmpacheHandler(_HTTPCloudHandler):
     def __init__(self, config):
         super().__init__(config)
         self.token = None
+        self._token_at = 0.0
         self.endpoint = config.get("ampache_url", "").rstrip("/")
         if self.endpoint and not self.endpoint.endswith("server/xml.server.php"):
             self.endpoint += "/server/xml.server.php"
 
-    def scan(self):
-        self.files = []
-        self.status_message = "Connecting to Ampache..."
+    # Session tokens are handed out by the server and eventually expire
+    # (restart, timeout, password change). Refresh before that happens
+    # instead of discovering it through a failed track.
+    TOKEN_TTL = 600
+
+    def _handshake(self):
+        """Authenticate and cache the session token."""
         if not self.endpoint:
             raise Exception("Ampache URL is not configured")
-
         # --- handshake: sha256(sha256(password) + timestamp) ---
         ts = str(int(time.time()))
         key = hashlib.sha256(self.config.get("ampache_password", "").encode()).hexdigest()
@@ -435,7 +452,45 @@ class AmpacheHandler(_HTTPCloudHandler):
             msg = err.text if err is not None else "handshake failed"
             raise Exception(f"Ampache handshake failed: {msg}")
         self.token = token_el.text
+        self._token_at = time.time()
         self._api_params = {"auth": self.token, "user": self.config.get("ampache_user", "")}
+
+    def _ensure_token(self):
+        if not self.token or (time.time() - self._token_at) > self.TOKEN_TTL:
+            self._handshake()
+        return self.token
+
+    @staticmethod
+    def _id_from_url(url):
+        """Recover the song id from a legacy saved stream URL."""
+        try:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(url or "").query)
+            return (query.get("id") or [""])[0]
+        except Exception:
+            return ""
+
+    def stream_url(self, file_info):
+        """Rebuild the stream URL with a live session token.
+
+        The saved catalog URL embeds the token from scan time; after a
+        restart it is dead and the server answers HTTP 200 with an XML
+        error, which FFmpeg reports as "Invalid data". Catalogs saved
+        before ids were stored recover the id from the old URL.
+        """
+        song_id = str(file_info.get("id") or
+                      self._id_from_url(file_info.get("url", "")))
+        if not song_id:
+            return file_info.get("url", "") or ""
+        token = self._ensure_token()
+        return self.endpoint + "?" + urllib.parse.urlencode({
+            "action": "stream", "id": song_id, "auth": token,
+            "user": self.config.get("ampache_user", ""),
+        })
+
+    def scan(self):
+        self.files = []
+        self.status_message = "Connecting to Ampache..."
+        self._handshake()
 
         # --- paginate the catalog ---
         limit = 1000
@@ -471,7 +526,7 @@ class AmpacheHandler(_HTTPCloudHandler):
                     }))
                 path = f"{artist}/{album}/{title}"
                 self._add_song(path=path, url=url, name=title, artist=artist, album=album,
-                               cover_url=art_url or None)
+                               cover_url=art_url or None, song_id=s.get("id"))
                 self.processed_items += 1
                 self.current_file = title
                 self.status_message = f"Ampache: fetched {self.processed_items} songs"
@@ -592,7 +647,7 @@ class SubsonicHandler(_HTTPCloudHandler):
                     self._add_song(
                         path=f"{artist}/{album_name}/{title}", url=url,
                         name=title, artist=artist, album=album_name,
-                        cover_url=cover_url or None)
+                        cover_url=cover_url or None, song_id=stream_id)
                 self.processed_items = i + 1
                 self.current_file = album_name
                 self.status_message = (f"Subsonic: {len(self.files)} tracks "

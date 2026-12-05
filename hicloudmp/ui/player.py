@@ -35,11 +35,22 @@ from PySide6.QtGui import QIcon, QAction, QKeySequence, QColor
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 
 # Import custom modules
+<<<<<<< C:/Users/tpwin/AppData/Local/Temp/ours.py
 from hicloudmp.core import secure_store
 from hicloudmp.utils import SUPPORTED_EXTS, is_music_file, scan_music_files, format_time, MEDIA_FOLDERS_FILE, CLOUD_FILES_FILE, PLAYLISTS_FILE, open_folder, atomic_write_text
 from hicloudmp.core.playlist import Playlist
 from hicloudmp.core.workers import DownloadWorker, ScanCloudWorker
 from hicloudmp.resources import resource_path
+=======
+import secure_store
+from utils import (
+    SUPPORTED_EXTS, is_music_file, scan_music_files, format_time, 
+    MEDIA_FOLDERS_FILE, CLOUD_FILES_FILE, PLAYLISTS_FILE, LIBRARY_CACHE_FILE,
+    open_folder, atomic_write_text
+)
+from playlist import Playlist
+from workers import DownloadWorker, ScanCloudWorker
+>>>>>>> C:/Users/tpwin/AppData/Local/Temp/theirs.py
 
 
 # Playlist files that can be dropped onto the queue (they get imported);
@@ -212,6 +223,18 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         # Stream-specific retry handlers (see _play_stream/_disconnect_stream_handlers)
         self._stream_status_handler = None
         self._stream_error_handler = None
+        self._stream_url = ""
+        self._stream_name = ""
+        # Consecutive dead tracks: after two, stop instead of skipping the
+        # rest of a (possibly 1,500-track) cloud queue.
+        self._stream_fail_streak = 0
+        self._stream_fail_at = 0.0
+        # Per-account provider instances keep the Ampache session token
+        # between tracks; cleared when the account changes or a stream fails.
+        self._cloud_handlers = {}
+        # Generation guard for background URL resolution: a late handshake
+        # must never start playback after the user picked another track.
+        self._cloud_play_gen = 0
         
         # Enable system media control (media keys)
         self.setup_system_media_controls()
@@ -251,6 +274,10 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         self.library_store = LibraryStore()
         self._local_scan_worker = None
         self._local_scan_thread = None
+        # Startup cache: the last completed scan renders before the
+        # background rescan finishes (see _load/_save_library_cache).
+        self._library_cache_loaded = False
+        self._library_cache_folders = None
 
         # UI
         self.setup_ui()
@@ -286,6 +313,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         self.load_media_folders()
         self.load_clouds()
         self.load_playlists()
+        self._load_library_cache()
         self.apply_output_device_setting()
         self._start_local_scan()
         
@@ -305,6 +333,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         
         self.web_server = None
         self.web_port = 5000
+        self._web_push_timer = None
         
         # Async cover fetch state now handled by MetadataController
         
@@ -563,6 +592,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             host = self.settings.value("web/host", "127.0.0.1")
             self.web_server = WebControlServer(self, host=host, port=self.web_port, token=token)
             self.web_server.start()
+            self._start_web_push()
             visible_ip = lan_ip() if host == "0.0.0.0" else None
             url = panel_url(self.web_port, token, lan_ip=visible_ip)
             self.status_bar.showMessage(
@@ -587,6 +617,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
     
     def stop_web_interface(self):
         """Stop the web interface server"""
+        self._stop_web_push()
         if getattr(self, 'web_server', None):
             try:
                 self.web_server.stop()
@@ -594,6 +625,30 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
                 pass
             self.web_server = None
             self.status_bar.showMessage("Web interface stopped")
+
+    def _start_web_push(self):
+        """Push the playhead to connected panels at 4 Hz. The panel's 1 Hz
+        poll stays as a fallback; this is what makes the remote feel live.
+        Runs on the UI thread, where the Qt player position is safe to read."""
+        if getattr(self, "_web_push_timer", None) is None:
+            self._web_push_timer = QTimer(self)
+            self._web_push_timer.setInterval(250)
+            self._web_push_timer.timeout.connect(self._push_web_progress)
+        self._web_push_timer.start()
+
+    def _stop_web_push(self):
+        timer = getattr(self, "_web_push_timer", None)
+        if timer is not None:
+            timer.stop()
+
+    def _push_web_progress(self):
+        server = getattr(self, "web_server", None)
+        if server is None:
+            return
+        try:
+            server.broadcast_progress()
+        except Exception:
+            pass
 
     def _push_web_state(self):
         """Push desktop-side changes to connected web panels. Safe no-op
@@ -1755,6 +1810,11 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
                 self.next_track()
                 
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
+            if getattr(self, "_stream_status_handler", None) is not None:
+                # The stream-specific slot owns this failure: it retries
+                # once. Skipping here as well used to start two tracks at
+                # once and produce the skip-storm.
+                return
             current_item = self.playlist[self.current_index] if self.playlist and 0 <= self.current_index < len(self.playlist) else None
             
             # Check if this is a network-related error
@@ -1927,9 +1987,14 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
                     url, cloud_type, cloud["config"], file_name,
                     auth=(auth_user, auth_pass) if auth_user else None,
                 )
+            elif (cloud_type == "ampache"
+                  and self._ampache_can_resolve(cloud, file_info)):
+                # Saved links embed a session token that expires. Rebuild
+                # the URL with a live token before handing it to FFmpeg.
+                self._start_ampache_play(cloud_idx, file_info, file_name)
             else:
-                # Ampache/Subsonic embed their session auth in the URL itself
-                # (action=stream / stream.view); stream directly.
+                # Subsonic URLs carry a stateless per-request token; play
+                # them directly.
                 if self._route_through_engine():
                     self._engine_start('url', url, file_name)
                 else:
@@ -1959,6 +2024,85 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             error_msg = f"Failed to start streaming: {str(e)}"
             self.status_bar.showMessage(error_msg)
             QMessageBox.critical(self, "Streaming Error", error_msg)
+
+    # ------------------------------------------------ cloud URL recovery
+    @staticmethod
+    def _ampache_can_resolve(cloud, file_info):
+        """True when this entry can be rebuilt from a live Ampache session."""
+        cfg = cloud.get("config") or {}
+        if not cfg.get("ampache_url"):
+            return False
+        if file_info.get("id"):
+            return True
+        # Legacy catalogs: the id rides in the saved URL.
+        return "id=" in (file_info.get("url") or "")
+
+    def _cloud_handler_for(self, cloud_idx):
+        """Reuse one provider instance per account so its session token
+        survives across tracks (one handshake, not one per song)."""
+        cloud = self.clouds[cloud_idx]
+        handler = self._cloud_handlers.get(cloud_idx)
+        if handler is None:
+            from cloud_handlers import CLOUD_TYPES
+            cls = CLOUD_TYPES.get(cloud.get("type"))
+            if cls is None:
+                return None
+            handler = cls(cloud.get("config") or {})
+            self._cloud_handlers[cloud_idx] = handler
+        return handler
+
+    def _resolve_cloud_stream_url(self, cloud_idx, file_info):
+        """Fresh playable URL for a catalog entry (network call: worker only)."""
+        handler = self._cloud_handler_for(cloud_idx)
+        if handler is not None:
+            url = handler.stream_url(file_info)
+            if url:
+                return url
+        return file_info.get("url", "") or ""
+
+    def _start_ampache_play(self, cloud_idx, file_info, display_name):
+        """Authenticate off the UI thread, then start playback on the UI
+        thread. The generation guard drops a late handshake if the user
+        already picked another track."""
+        import threading as _threading
+        self._cloud_play_gen = getattr(self, "_cloud_play_gen", 0) + 1
+        gen = self._cloud_play_gen
+        # A previous stream's retry handler must not fire during the
+        # handshake and restart the old track.
+        self._disconnect_stream_handlers()
+        cloud_name = self.clouds[cloud_idx].get("name", "cloud")
+        self.status_bar.showMessage(f"Connecting to {cloud_name}…")
+
+        def work():
+            try:
+                url = self._resolve_cloud_stream_url(cloud_idx, file_info)
+            except Exception as e:
+                self.run_on_ui.emit(
+                    lambda e=e, gen=gen: self._on_cloud_resolve_failed(gen, e))
+            else:
+                self.run_on_ui.emit(
+                    lambda u=url, gen=gen: self._on_cloud_resolved(
+                        gen, u, display_name))
+
+        _threading.Thread(target=work, daemon=True, name="cloud-auth").start()
+
+    def _on_cloud_resolved(self, gen, url, display_name):
+        if gen != getattr(self, "_cloud_play_gen", 0):
+            return
+        if self._route_through_engine():
+            self._engine_start('url', url, display_name)
+        else:
+            self._play_stream(url, display_name)
+
+    def _on_cloud_resolve_failed(self, gen, error):
+        if gen != getattr(self, "_cloud_play_gen", 0):
+            return
+        msg = f"Cloud login failed: {str(error)[:160]}"
+        self.status_bar.showMessage(msg, 8000)
+        try:
+            self._tray_toast("HiCloud MP", msg)
+        except Exception:
+            pass
     
     def _dispose_finished_scan_threads(self, threads):
         """deleteLater() scan threads that have stopped.
@@ -2167,15 +2311,34 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             self.status_bar.showMessage(f"Download setup failed: {e}. Streaming instead…")
             self._play_stream(url, display_name)
     def _on_stream_media_status(self, status):
+        # Deferred "play once enough data arrived" path (kept for the
+        # buffered-start route).
         if getattr(self, '_pending_stream_play', False):
             if status in (QMediaPlayer.MediaStatus.BufferedMedia, QMediaPlayer.MediaStatus.LoadedMedia):
                 self.player.play()
                 self._pending_stream_play = False
                 try:
-                    self.player.mediaStatusChanged.disconnect(self._on_stream_media_status)
+                    self.player.mediaStatusChanged.disconnect(
+                        self._stream_status_handler or self._on_stream_media_status)
                 except Exception:
                     pass
-    
+            return
+        url = getattr(self, "_stream_url", "")
+        name = getattr(self, "_stream_name", "")
+        if status == QMediaPlayer.MediaStatus.BufferedMedia:
+            # Success: a later dead track starts a fresh failure streak.
+            self._reset_stream_retry()
+            self._stream_fail_streak = 0
+            self.status_bar.showMessage(f"Playing stream: {name}")
+        elif status == QMediaPlayer.MediaStatus.StalledMedia:
+            self.status_bar.showMessage("Stream stalled. Reconnecting…")
+            self._schedule_stream_retry(url, name)
+        elif status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self.status_bar.showMessage("Invalid media. Reconnecting…")
+            self._schedule_stream_retry(url, name)
+        # EndOfMedia is a normal finish: the app-wide handler advances the
+        # queue. Retrying here would start the track a second time.
+
     def _reset_stream_retry(self):
         """Reset stream retry state."""
         self._stream_retry = {
@@ -2214,9 +2377,9 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             print(f"schedule_stream_retry error: {e}")
 
     def _give_up_stream(self, url, display_name):
-        """Retries exhausted: stop hammering the dead URL. When it was the
-        playlist row being played, advance to the next entry - each
-        give-up moves the index forward, so dead playlists terminate."""
+        """Retries exhausted: stop hammering the dead URL. Advance to the
+        next row, but stop after two dead rows in a row so a broken cloud
+        account cannot skip through a 1,500-track queue."""
         self._reset_stream_retry()
         try:
             self.player.stop()
@@ -2225,15 +2388,36 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             pass
         self._disconnect_stream_handlers()
         name = display_name or "stream"
+        current = None
+        if 0 <= self.current_index < len(self.playlist):
+            current = self.playlist[self.current_index]
+        is_current = (
+            (isinstance(current, dict) and current.get("type") == "cloud")
+            or (isinstance(current, str) and current == url)
+        )
+        if not is_current:
+            self.status_bar.showMessage(f"Stream unavailable: {name}", 5000)
+            return
+
+        # The provider's cached session token may be the reason: drop it so
+        # the next attempt re-authenticates instead of reusing a dead token.
+        if isinstance(current, dict):
+            self._cloud_handlers.pop(current.get("cloud_idx"), None)
+
+        now = time.time()
+        last = getattr(self, "_stream_fail_at", 0.0)
+        if last and now - last > 300:
+            self._stream_fail_streak = 0
+        self._stream_fail_streak = getattr(self, "_stream_fail_streak", 0) + 1
+        self._stream_fail_at = now
         try:
             self._tray_toast("HiCloud MP", f"Stream unavailable: {name}")
         except Exception:
             pass
-        current = None
-        if 0 <= self.current_index < len(self.playlist):
-            current = self.playlist[self.current_index]
-        if not (isinstance(current, str) and current == url):
-            self.status_bar.showMessage(f"Stream unavailable: {name}", 5000)
+        if self._stream_fail_streak >= 2:
+            self.status_bar.showMessage(
+                "Playback stopped: the cloud server is not responding. "
+                "Check the account in Settings → Cloud.", 8000)
             return
         if self.current_index + 1 < len(self.playlist):
             self.status_bar.showMessage(
@@ -2307,6 +2491,9 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             # advance / shuffle / repeat) must keep working afterwards.
             self._disconnect_stream_handlers()
             self.player.setSource(QUrl(url))
+            # Shared status slot reads these; EndOfMedia is a normal finish.
+            self._stream_url = url
+            self._stream_name = display_name
 
             # Error handling with retry
             def handle_error(error, error_string):
@@ -2327,25 +2514,12 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
                 # Fallback: if signature mismatch, still attempt reconnect on media status
                 self._stream_error_handler = None
 
-            # Media status handling for stalled/invalid/end
-            def handle_media_status(status):
-                if status == QMediaPlayer.MediaStatus.BufferedMedia:
-                    # Success path: reset retry counter
-                    self._reset_stream_retry()
-                    self.status_bar.showMessage(f"Playing stream: {display_name}")
-                elif status == QMediaPlayer.MediaStatus.StalledMedia:
-                    # Network hiccup; schedule retry soon
-                    self.status_bar.showMessage("Stream stalled. Reconnecting…")
-                    self._schedule_stream_retry(url, display_name)
-                elif status == QMediaPlayer.MediaStatus.InvalidMedia:
-                    self.status_bar.showMessage("Invalid media. Reconnecting…")
-                    self._schedule_stream_retry(url, display_name)
-                elif status == QMediaPlayer.MediaStatus.EndOfMedia:
-                    # Some streams end unexpectedly; try to resume quickly
-                    self._schedule_stream_retry(url, display_name, immediate=True)
-
-            self.player.mediaStatusChanged.connect(handle_media_status)
-            self._stream_status_handler = handle_media_status
+            # Media status handling lives in _on_stream_media_status: the
+            # app-wide handler ignores InvalidMedia while this slot owns the
+            # stream, so a failed track is retried once instead of skipped
+            # while a retry is already in flight.
+            self._stream_status_handler = self._on_stream_media_status
+            self.player.mediaStatusChanged.connect(self._stream_status_handler)
 
             # Start playback
             self.player.play()
@@ -2500,6 +2674,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             except Exception as e:
                 QMessageBox.warning(self, "Error", f"Could not load cloud accounts: {e}")
                 self.clouds = []
+        getattr(self, "_cloud_handlers", {}).clear()
         self.update_library_tree()
         
     def load_playlists(self):
@@ -3054,6 +3229,9 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             changed = True
         if changed:
             self.save_clouds()
+            # Credentials/endpoints may have changed: drop cached provider
+            # sessions so the next play authenticates with the new config.
+            self._cloud_handlers.clear()
             self.update_library_tree()
             self.status_bar.showMessage(f"Cloud accounts updated ({len(self.clouds)})")
     
@@ -3151,10 +3329,22 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             self._local_scan_worker.abort()
         self._local_scan_worker = None
         self._local_scan_thread = None
-        self.library_store.reset()
-        self.update_library_tree()
         if not self.media_folders:
+            self._library_cache_loaded = False
+            self._library_cache_folders = None
+            self.library_store.reset()
+            self.update_library_tree()
             return
+        use_cache = (self._library_cache_loaded
+                     and self.media_folders == self._library_cache_folders)
+        if use_cache:
+            # Cached rows stay on screen; the worker refreshes them in place.
+            self.library_store.begin_rescan()
+        else:
+            self._library_cache_loaded = False
+            self._library_cache_folders = None
+            self.library_store.reset()
+            self.update_library_tree()
         worker = LibraryScanWorker(self.media_folders, self.run_on_ui.emit)
         worker.on_folder = lambda f, s: self._on_local_folder_scanned(gen, f, s)
         worker.on_files = lambda f, c: self._on_local_files_scanned(gen, f, c)
@@ -3205,7 +3395,51 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
             return
         self._local_scan_worker = None
         self._local_scan_thread = None
+        # The fresh index is authoritative: drop tags for files that are
+        # gone, render the final tree, and cache it for the next launch.
+        self.library_store.prune_tags()
+        self.update_library_tree()
+        self._save_library_cache()
         self.status_bar.showMessage(f"Library scan complete: {total} tracks", 5000)
+
+    # ------------------------------------------------ startup library cache
+    def _load_library_cache(self):
+        """Restore the last completed scan so the tree is usable at once.
+
+        The background scan still runs; this only removes the wait. A cache
+        written for a different folder set is ignored.
+        """
+        self._library_cache_loaded = False
+        self._library_cache_folders = None
+        try:
+            if not os.path.exists(LIBRARY_CACHE_FILE):
+                return
+            with open(LIBRARY_CACHE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or \
+                    data.get("media_folders") != list(self.media_folders):
+                return
+            from library_store import LibraryStore
+            self.library_store = LibraryStore.from_dict(data)
+            self._library_cache_folders = list(self.media_folders)
+            self._library_cache_loaded = True
+            self.update_library_tree()
+            count = self.library_store.local_count()
+            if count:
+                self.status_bar.showMessage(
+                    f"Library: {count} tracks (cached, refreshing…)", 4000)
+        except Exception as e:
+            print(f"library cache load failed: {e}")
+
+    def _save_library_cache(self):
+        """Atomically persist the completed scan for the next launch."""
+        try:
+            payload = self.library_store.to_dict(self.media_folders)
+            atomic_write_text(LIBRARY_CACHE_FILE, json.dumps(payload))
+            self._library_cache_folders = list(self.media_folders)
+            self._library_cache_loaded = True
+        except Exception as e:
+            print(f"library cache save failed: {e}")
 
     # ------------------------------------------------ audio output device
     def _make_native_output(self, device):
@@ -3511,6 +3745,7 @@ class MusicPlayer(QMainWindow, PlaybackEngineMixin, PlayHistoryMixin,
         except Exception:
             pass
         # Stop web server if running (guarded: close must complete)
+        self._stop_web_push()
         try:
             if self.web_server:
                 self.web_server.stop()
