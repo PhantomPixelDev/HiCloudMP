@@ -1,6 +1,8 @@
 name: linux-debug
 
 on:
+  push:
+    branches: [debug/linux-crash]
   workflow_dispatch:
 
 jobs:
