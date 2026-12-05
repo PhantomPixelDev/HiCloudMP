@@ -887,3 +887,16 @@ Suite: 473 passed, 2 skipped. Ruff: clean.
 
 Suite: 493 passed, 2 skipped. Ruff: clean.
 
+## 2026-12-05 — port to package layout, release v1.0.6
+
+- Rebased the two changes above onto the `hicloudmp/` package layout so
+  `main` is a fast-forward again: imports now resolve through
+  `hicloudmp.core` / `hicloudmp.cloud` / `hicloudmp.ui`, and the cover cache
+  lives at `hicloudmp/core/cover_cache.py`.
+- Tagged `v1.0.6` and published the release (Windows installer + portable
+  zip, Linux AppImage/tarball, macOS arm64/intel DMG) via
+  `.github/workflows/build.yml`. This is the first stable release since
+  v1.0.5; the earlier `v1.0.6-rc.*` tags were prereleases.
+
+Suite: 527 passed, 2 skipped. Ruff: clean.
+
